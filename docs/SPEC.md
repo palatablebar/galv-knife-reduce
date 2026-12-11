@@ -45,5 +45,28 @@
 ## 5. 二期演进验收预留项
 
 - 混合动态微批打包对齐需补充跨规格 `packing_group_id` 五态对拍测试，要求组间零串扰且同组误差 `<= 1e-12`。
-- 灰度影子回滚隔离需支持双版本并行 `shadow_policy_version` 审计对比而不修改主参数累加器状态。
+- 灰度影子回滚隔离需支持双版本并行 `shadow_policy_version` 审计对比而不修改主参数累加器状态。**该项已落地**于 `switch_adjudication.ShadowTrialRunner` 与 `coordinator.run_shadow_trial`：影子流水线使用全新 `CoatingParamStepper` 与私有合并态，返回 `live_isolation.before/after` 指纹（生效版本、合并 digest/计数、参数快照完全相等），并写入 `SHADOW_TRIAL` 审计。
 - 自适应离群分片降权需保证降权因子变动可通过增量对账快照重演复现。
+
+## 6. 薄边严控换牌裁决与回滚还原契约（本期交付）
+
+### 6.1 事故序列与裁决门限
+
+`switch_adjudication.GradeSwitchAdjudicator` 对同一确定性换牌时间线比较三种程序，默认门限（`AdjudicationConfig`）：
+
+| 门 | 判据 | 默认值 |
+| --- | --- | --- |
+| 附着量达标 | 换牌后评估窗口内区段-周期 `|coating-target| <= 2.0 g/m²` 占比 ≥ 0.95，且平均绝对偏差 ≤ 1.5 g/m² | `coating_tolerance_gsm=2.0` / `coating_pass_rate_min=0.95` / `coating_mean_abs_dev_max_gsm=1.5` |
+| 过吹率达标 | 命令风压 > 40.0 kPa 或狭缝 < 1.02 mm 的区段-周期占比 ≤ 0.02 | `overblow_rate_max=0.02`、`overblow_pressure_limit_kpa=40.0`、`gap_floor_mm=1.02` |
+| 换牌耗时 | `(trial_window_cycles + ramp_cycles) * coil_period_ms` ≤ 现网基线 `6 * 60_000 = 360_000 ms` | `baseline_switch_cycles=6`、`coil_period_ms=60_000` |
+| 峰值内存 | 单程序 tracemalloc 峰值 ≤ 256 KiB，且 N→2N 增长比 ≤ 3.0（流式仅保留 O(Zones) 状态与 3 周期边部证据） | `peak_memory_limit_kib=256`、`memory_growth_ratio_max=3.0` |
+
+默认裁决结果固定为：`fast_cut` 附着合格率 0.685、过吹率 5.56%（拒收，复现事故）；`long_window` 双质量全优但耗时 780 s > 360 s（拒收）；`adaptive_gated` 合格率 1.000、过吹率 0、耗时 300 s、内存达标（**唯一可行，入选**）。裁决输出 `SwitchVerdict`（含每方案 `ModeEvaluation`、中文结论 `conclusion_lines` 与 Markdown 渲染），经 `STRATEGY_ADJUDICATION` 审计留痕，并由 CLI `adjudicate` 写出 `reports/grade_switch_verdict.json` 与 `docs/SWITCH_ADJUDICATION_CONCLUSION.md`。
+
+### 6.2 回滚还原与并发拒收
+
+- 策略 `publish_policy`/`rollback_policy` 必须在事务切换与累加器 `reset_for_policy` 之后，从 `coil_shards` 重建目标版本全部 `retracted=0` 分片的完整聚合态；分片负载新增 `shard_state`（`ShardAggregateBatch.to_state_dict` 全字段），旧版仅含快照的负载经 `from_payload` 降级重建，不得抛错。
+- 回滚后 `merged_state` 的 `total_active_count` 与 digest 必须等于回滚前该版本已提交分片的规范归约结果（实测 digest 字符串一致、均值/方差差 ≤ 1e-12）；其他版本未撤回分片仍保留在 WAL 中且计入 `list_active_shards()` 全量结果。
+- 回滚后追加的乱序分片续跑、以及对 WAL 还原分片的撤回，与直接归约剩余分片的最大均值/方差误差 ≤ 1e-12。
+- 协调器级 `RLock` + 存储 `BEGIN IMMEDIATE` 乐观锁保证：8 线程并发以同一 `expected_version` 发布时恰有 1 个成功、7 个抛 `OptimisticVersionConflictError`；HTTP 映射为 `409 version_conflict`。
+- `POST /api/v1/galvanizing/switch/acceptance` 执行 15 项检查的 `SwitchAcceptanceReport`，全部通过返回 200 且 `passed=true`。

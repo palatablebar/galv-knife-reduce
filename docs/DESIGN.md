@@ -58,5 +58,30 @@ Top:      coordinator.py -> http_api.py / cli.py
 ## 4. 二期演进预留挂钩
 
 1. **动态混合微批打包对齐（Mixed Dynamic Micro-Batch Packing）**：在 `strip_coil_intake` 与 `airknife_shard_agg` 之间预留按钢种/厚度分组的 `packing_group_id` 键扩展位，二期可在同一微批内混排不同目标克重钢卷而不发生跨组统计串扰。
-2. **双版本灰度影子回滚隔离（Canary Dual-Version Shadow Rollback）**：在 `galv_policy_store` 的策略表与 `coordinator.py` 中预留影子评估通道，允许候选气刀策略在只读影子累加器上并行推演，确认无异常后再原子切换主版本，故障时毫秒级回退零残留。
+2. **双版本灰度影子回滚隔离（Canary Dual-Version Shadow Rollback）**：在 `galv_policy_store` 的策略表与 `coordinator.py` 中预留影子评估通道，允许候选气刀策略在只读影子累加器上并行推演，确认无异常后再原子切换主版本，故障时毫秒级回退零残留。**本期已落地**为 `switch_adjudication` 子包：`ShadowTrialRunner` 复用无状态的 intake/align/aggregator/dross 服务但始终新建 `CoatingParamStepper` 与分片合并态，候选与现网策略可各跑一条私有流水线并输出区段均值差与参数快照对比；协调器在影子前后采集 `_live_fingerprint()`（生效版本、合并 digest/计数、参数快照）证明零扰动，审计事件 `SHADOW_TRIAL` 记录 `shadow_policy_version`。
 3. **异常分片自适应降权与增量对账快照（Adaptive Outlier Downweighting & Incremental Reconciliation）**：在 `dross_anomaly_gate` 与 `airknife_shard_agg` 之间预留连续置信权重乘子接口，二期支持对持续漂移的测厚探头分片实施软降权，并按水位窗口定期落盘增量对账快照。
+
+## 5. 薄边严控换牌裁决与有效钢卷态重建（本期新增）
+
+### 5.1 事故链路与裁决模型
+
+事故叙事被固化为可复现的确定性验收场景（`switch_adjudication/acceptance.py`，15 项检查）：v1 `gi-z120-standard` 下四个乱序提交分片建立有效汇总 → 发布 v2 `gi-z120-tight-edge`（薄边严控：目标 122、额定风压 35.5 kPa、狭缝 1.10 mm、更激进的边部强制风压）并提交两个未撤回试行分片 → 快切数字孪生复现附着量偏离（合格率 0.685、平均偏差 1.51 g/m²）与过吹频发（过吹率 5.56%，边部命令 40.2–42.5 kPa 越过 40 kPa 现网上限）→ 回滚 v1 并校验状态还原 → 乱序续跑与撤回等价 → 8 线程并发切版仅一个赢家。
+
+裁决器 `GradeSwitchAdjudicator` 对三个程序使用同一确定性换牌时间线（24 周期、第 6 周期换牌号边界、6 区段、正弦扰动），以流式循环累积计数/矩，仅保留每区 O(1) 控制器状态与 3 周期边部证据：
+
+- `fast_cut`：1 周期校准、无守卫、4.2 kPa 追赶瞬态与慢裁剪反馈（`trim_lr=0.12`、误差裁剪 0.6），产生越限命令与过吹额外剥锌惩罚；
+- `long_window`：10 周期满窗校准（校准成熟度 `W/6` 饱和）+ 3 周期缓斜坡，质量全优但 `W+ramp=13` 周期（780 s）超过现网 6 周期（360 s）基线；
+- `adaptive_gated`：3 周期短窗校准 + 2 周期斜坡 + 过吹硬钳制（40.0 kPa / 1.02 mm）+ 1.1 kPa/周期摆率限制 + 闭环 trim，双质量门与时间/内存门全部通过。
+
+选择规则为“仅在 `feasible`（四个门全过）集合中按质量裕度打分、同分取耗时更短者”，因此默认场景唯一入选 `adaptive_gated`；若自定义门限使无方案可行，则 `selected_mode=None` 且结论要求维持现网策略转人工复核，绝不静默放行。内存门由 `tracemalloc` 在全局锁内对 N/2N 两次流式轨迹取峰值并计算增长比，配合 `CoatingParitySuite` 的真实气刀归约基准（480 帧 2N 峰值约 21 KiB、增长比约 0.9）双重守住现网上限。
+
+### 5.2 WAL 负载全量状态与回滚重建
+
+此前协调器在 `publish_policy`/`rollback_policy` 中直接 `_committed_shards.clear()` 并把 `_merged_batch` 置空，而 `coil_shards` 中未撤回分片仍在——DB 审计视图不丢行，但协调器内存汇总“丢失”，且回滚后对旧分片的撤回无法精确扣减。修复采用“WAL 为唯一权威、内存态可重建”：
+
+1. 提交负载在原 `shard` 快照之外新增 `shard_state`，写入 `ZoneShardAccumulator` 全部补偿字段与规范键（`to_state_dict`/`from_state_dict`，JSON 浮点按最短表示无损往返）；
+2. `ShardAggregateBatch.from_payload` 优先还原全量累加器，旧负载仅有快照时用 `anchor=mean、m2=variance*count` 做矩级降级重建；
+3. 换版/回滚成功后调用 `_restore_effective_state_locked(policy)`，按 `list_active_shards(policy_version)`（`retracted=0`）顺序重建字典并经规范合并器生成 `active-merged`；协调器初始化（含磁盘库重开）同样执行；
+4. 所有协调器写路径与影子指纹采集位于同一 `RLock`，与存储层 `BEGIN IMMEDIATE` 形成“进程内串行 + 跨进程事务乐观锁”两层防冲突。
+
+该设计使回滚后摘要 digest 与回滚前逐字符一致、撤回后矩差为 0，并保持既有 55 个测试契约不变（新增 21 个专项测试，全量 76 测试通过）。

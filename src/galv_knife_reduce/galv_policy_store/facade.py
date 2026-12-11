@@ -272,6 +272,36 @@ class GalvPolicyStore:
                 for r in rows
             ]
 
+    def append_audit_event(
+        self,
+        event_type: str,
+        batch_id: str,
+        policy_version: int,
+        detail: dict[str, object] | None = None,
+        ts_ms: int | None = None,
+    ) -> AuditRow:
+        """Append an arbitrary append-only audit event (shadow trial, adjudication, ...)."""
+        now_ms = int(time.time() * 1000) if ts_ms is None else ts_ms
+        with self._immediate_tx() as cur:
+            self._append_audit(
+                cur, event_type, batch_id or "", int(policy_version), detail or {}, now_ms
+            )
+            row = cur.execute(
+                "SELECT * FROM coating_audit_rows WHERE row_id = last_insert_rowid();"
+            ).fetchone()
+            return self._row_to_audit(row)
+
+    @staticmethod
+    def _row_to_audit(row: sqlite3.Row) -> AuditRow:
+        return AuditRow(
+            row_id=int(row["row_id"]),
+            event_type=str(row["event_type"]),
+            batch_id=str(row["batch_id"]),
+            policy_version=int(row["policy_version"]),
+            detail_json=str(row["detail_json"]),
+            created_ts_ms=int(row["created_ts_ms"]),
+        )
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

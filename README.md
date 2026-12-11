@@ -28,13 +28,21 @@ PYTHONPATH=src python3 -m galv_knife_reduce.cli bench --items 480 --batches 10
 # 3. 运行五态对拍、乐观锁冲突、幂等重放、迟到分片撤回与策略回滚演练
 PYTHONPATH=src python3 -m galv_knife_reduce.cli fault-replay
 
+# 3b. 薄边严控换牌裁决：事故复盘 + 影子隔离 + 回滚还原 + 乱序续跑 + 并发切版拒收，
+#     对快切/长窗/自适应守卫三方案做附着量、过吹率、换牌耗时、峰值内存四维裁决，
+#     默认写出 reports/grade_switch_verdict.json 与 docs/SWITCH_ADJUDICATION_CONCLUSION.md
+PYTHONPATH=src python3 -m galv_knife_reduce.cli adjudicate
+
+# 3c. 仅运行候选薄边策略的隔离影子试行（不触碰现网风压与汇总）
+PYTHONPATH=src python3 -m galv_knife_reduce.cli shadow-trial
+
 # 4. 启动本地标准库 HTTP API 服务（默认 127.0.0.1:8000）
 PYTHONPATH=src python3 -m galv_knife_reduce.cli serve --host 127.0.0.1 --port 8000
 ```
 
-## 系统架构与七个独立业务子包
+## 系统架构与八个业务子包
 
-工程在 `src/galv_knife_reduce/` 下按严格有向无环图（DAG）拆分七个职责独立的业务子包，每个子包均通过 `dto.py`、`facade.py` 与 `__init__.py` 暴露稳定公共门面，跨子包禁止反向或私有导入：
+工程在 `src/galv_knife_reduce/` 下按严格有向无环图（DAG）拆分职责独立的业务子包（一期七个 + 二期换牌裁决一个），每个子包均通过 `dto.py`、`facade.py` 与 `__init__.py` 暴露稳定公共门面，跨子包禁止反向或私有导入：
 
 1. `strip_coil_intake`：带钢钢卷区段测厚帧接入、因果时间戳水位截断（阻断未来窗口穿越）、焊缝/填充/哨兵值掩码隔离，以及按 `(coil_id, zone_idx, ts_ms)` 规范排序。
 2. `zinc_gauge_align`：高基线锌层克重与气刀风压的锚点中心化对齐，防止大偏移量导致的有效数字抵消，并提供零方差与空区段保护。
@@ -43,8 +51,11 @@ PYTHONPATH=src python3 -m galv_knife_reduce.cli serve --host 127.0.0.1 --port 80
 5. `dross_anomaly_gate`：带钢边部过镀与锌渣异常评分，采用最大值平移指数权重归一以防止极端置信分上溢或下溢，同时保证掩码槽位零权重贡献。
 6. `galv_policy_store`：SQLite WAL 事务存储（`galv_policies`、`coil_shards`、`coating_audit_rows`），基于 `BEGIN IMMEDIATE` 实现版本乐观锁、批次幂等去重、迟到分片撤回与版本回滚。
 7. `coating_parity_suite`：逐条/微批/合批/乱序/分片/掩码五态对拍器、故障重放校验与 `tracemalloc` O(N) 流式内存基准套件。
+8. `switch_adjudication`（二期落地）：薄边严控换牌的**双版本影子试行通道**（`ShadowTrialRunner` 在私有累加器上并行推演候选策略，零扰动现网风压指令与汇总）、快切/长窗/自适应守卫三程序的确定性换牌过渡数字孪生对拍、附着量合格率与过吹率双质量门 + 换牌耗时预算 + 峰值内存门的**系统裁决与结论落盘**（`GradeSwitchAdjudicator`/`SwitchVerdict`/`SwitchAcceptanceReplay`；审计事件 `SHADOW_TRIAL`、`STRATEGY_ADJUDICATION`）。
 
 顶层编排入口位于 `coordinator.py`、`http_api.py` 与 `cli.py`，负责将 `galv_policy_store` 的生效策略版本一致传播至下游的对齐、参数更新与锌渣门控三个子包。
+
+**回滚即还原有效钢卷态**：`GalvanizingCoordinator.publish_policy`/`rollback_policy` 在策略原子切换与参数累加器隔离后，依据 `coil_shards` 表中目标版本 `retracted=0` 分片及其 `payload_json.shard_state`（完整补偿累加器字段，JSON 浮点无损往返）重建 `_committed_shards` 与 `active-merged` 汇总；进程重启打开同一 SQLite 库时同样自动重建。回滚不再丢失未撤回钢卷汇总；回滚后的乱序续跑与直接归约剩余分片误差 `<= 1e-12`，回滚后撤回已还原分片同样满足撤回等价。协调器以 `RLock` 串行化提交/切版/回滚/撤回，配合存储层 `BEGIN IMMEDIATE` 乐观锁，并发切版仅一个版本生效，其余抛 `OptimisticVersionConflictError`（HTTP `409`）。
 
 ## HTTP API 接口说明
 
@@ -57,13 +68,17 @@ PYTHONPATH=src python3 -m galv_knife_reduce.cli serve --host 127.0.0.1 --port 80
 - `GET /api/v1/galvanizing/audit?limit=50`：查询有效已提交分片与 SQLite WAL 审计流水。
 - `POST /api/v1/galvanizing/rollback`：执行气刀策略版本回滚或新版本发布，并同步清空旧版残留参数累加器。
 - `POST /api/v1/galvanizing/retract`：对迟到或复检不合格的已提交分片执行撤回，精确剔除其对区段统计的贡献。
+- `POST /api/v1/galvanizing/switch/shadow-trial`：在私有影子通道上并行评估候选薄边策略（可带 `frames`/`watermark_ms` 或用合成帧），返回影子 digest、参数快照、与现网策略的区段对比及 `live_isolation` 指纹证明，不修改现网风压与汇总。
+- `POST /api/v1/galvanizing/switch/adjudicate`：运行快切/长窗/自适应守卫三方案裁决，返回 `SwitchVerdict`（各方案附着量合格率、过吹率、换牌耗时、峰值内存、门限失败项、入选模式与中文结论），并追加 `STRATEGY_ADJUDICATION` 审计。
+- `POST /api/v1/galvanizing/switch/acceptance`：执行 15 项叙事验收重放（事故复盘、影子隔离、回滚还原、WAL 留存、乱序续跑、撤回等价、8 线程并发切版拒收、审计留痕、现网流式内存基准），全过返回 `200`，否则 `422`。
+- `GET /api/v1/galvanizing/switch/verdict`：查询最近一次裁决结论（尚无裁决时 `404`）。上述路径均提供无 `/switch` 中缀的别名（如 `/api/v1/galvanizing/adjudicate`）。
 
 ## 二期演进预留接口
 
 在保持当前版本全部功能与测试契约稳定的前提下，架构已在 `docs/DESIGN.md` 与 `docs/SPEC.md` 中预留三类扩展演进挂钩：
 
 - 动态变长钢卷混合微批打包对齐（跨规格钢卷混排不串扰的区段分组归约钩子）。
-- 双版本灰度影子回滚隔离（主策略与候选策略并行评估、无损切换与瞬时回退）。
+- 双版本灰度影子回滚隔离（主策略与候选策略并行评估、无损切换与瞬时回退）——**已由 `switch_adjudication` 落地**：`ShadowTrialRunner` 私有流水线 + `SHADOW_TRIAL` 审计对比 + 裁决驱动的自适应守卫换牌程序，结论见 `docs/SWITCH_ADJUDICATION_CONCLUSION.md`。
 - 漂移测厚探头自适应降权与增量对账快照（面向异常分片软降权的增量核对机制）。
 
 ## 可选容器化部署

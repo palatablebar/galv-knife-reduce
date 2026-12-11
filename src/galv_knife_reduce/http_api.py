@@ -17,6 +17,58 @@ from .galv_policy_store.dto import (
     PolicyNotFoundError,
 )
 from .strip_coil_intake.dto import CoilGaugeFrame, IntakeValidationError
+from .switch_adjudication.dto import AdjudicationConfig
+from .switch_adjudication.simulator import default_candidate_policy
+
+
+def _candidate_policy_from_payload(payload: dict[str, Any], active: GalvPolicyVersion) -> GalvPolicyVersion:
+    """Build a candidate thin-edge policy from a request body, defaulting to the v2 recipe."""
+    base = default_candidate_policy()
+    return GalvPolicyVersion(
+        version=int(payload.get("version", base.version)),
+        policy_name=str(payload.get("policy_name", base.policy_name)),
+        target_gsm=float(payload.get("target_gsm", base.target_gsm)),
+        baseline_offset_gsm=float(payload.get("baseline_offset_gsm", base.baseline_offset_gsm)),
+        pressure_nominal_kpa=float(payload.get("pressure_nominal_kpa", base.pressure_nominal_kpa)),
+        gap_nominal_mm=float(payload.get("gap_nominal_mm", base.gap_nominal_mm)),
+        dross_z_threshold=float(payload.get("dross_z_threshold", base.dross_z_threshold)),
+        step_lr=float(payload.get("step_lr", base.step_lr)),
+        grad_clip=float(payload.get("grad_clip", base.grad_clip)),
+        decay_factor=float(payload.get("decay_factor", base.decay_factor)),
+        created_ts_ms=int(payload.get("created_ts_ms", base.created_ts_ms)),
+    )
+
+
+def _config_from_payload(payload: dict[str, Any]) -> AdjudicationConfig | None:
+    raw = payload.get("config")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise IntakeValidationError("config must be a JSON object")
+    int_fields = {
+        "zones", "horizon_cycles", "boundary_cycle", "coil_period_ms",
+        "baseline_switch_cycles", "evidence_cycles",
+    }
+    float_fields = {
+        "coating_tolerance_gsm", "coating_pass_rate_min",
+        "coating_mean_abs_dev_max_gsm", "overblow_rate_max",
+        "overblow_pressure_limit_kpa", "gap_floor_mm",
+        "peak_memory_limit_kib", "memory_growth_ratio_max",
+    }
+    kwargs: dict[str, Any] = {}
+    try:
+        for key in int_fields & set(raw):
+            kwargs[key] = int(raw[key])
+        for key in float_fields & set(raw):
+            kwargs[key] = float(raw[key])
+        unknown = set(raw) - int_fields - float_fields
+        if unknown:
+            raise IntakeValidationError(f"unknown adjudication config fields: {sorted(unknown)}")
+        return AdjudicationConfig(**kwargs)
+    except (TypeError, ValueError) as exc:
+        if isinstance(exc, IntakeValidationError):
+            raise
+        raise IntakeValidationError(f"invalid adjudication config: {exc}") from exc
 
 
 class GalvHTTPApplication:
@@ -30,6 +82,10 @@ class GalvHTTPApplication:
         {"method": "GET", "path": "/api/v1/galvanizing/audit", "summary": "Inspect committed shards and WAL audit rows"},
         {"method": "POST", "path": "/api/v1/galvanizing/rollback", "summary": "Roll back or publish air-knife policy version"},
         {"method": "POST", "path": "/api/v1/galvanizing/retract", "summary": "Retract a committed late coil shard"},
+        {"method": "POST", "path": "/api/v1/galvanizing/switch/shadow-trial", "summary": "Isolated dual-version shadow trial of candidate strategy"},
+        {"method": "POST", "path": "/api/v1/galvanizing/switch/adjudicate", "summary": "Adjudicate fast/long/adaptive grade-switch procedures"},
+        {"method": "POST", "path": "/api/v1/galvanizing/switch/acceptance", "summary": "Run full incident-to-verdict acceptance replay"},
+        {"method": "GET", "path": "/api/v1/galvanizing/switch/verdict", "summary": "Return the most recent adjudication verdict"},
     )
 
     def __init__(self, coordinator: GalvanizingCoordinator) -> None:
@@ -160,6 +216,73 @@ class GalvHTTPApplication:
                     raise IntakeValidationError("batch_id is required")
                 reason = str(payload.get("reason", "http-retract"))
                 return (HTTPStatus.OK, self._coordinator.retract_batch(batch_id, reason=reason))
+
+            if upper_method == "GET" and path in (
+                "/api/v1/galvanizing/switch/verdict",
+                "/api/v1/galvanizing/verdict",
+            ):
+                verdict = self._coordinator.get_last_verdict()
+                if verdict is None:
+                    return (
+                        HTTPStatus.NOT_FOUND,
+                        {"error": "resource_not_found", "message": "no adjudication verdict has been produced yet"},
+                    )
+                return (HTTPStatus.OK, verdict)
+
+            if upper_method == "POST" and path in (
+                "/api/v1/galvanizing/switch/shadow-trial",
+                "/api/v1/galvanizing/shadow-trial",
+                "/api/v1/galvanizing/shadow",
+            ):
+                payload = self._parse_json_body(body_bytes)
+                active = self._coordinator.store.get_active_policy()
+                candidate = _candidate_policy_from_payload(payload, active)
+                raw_frames = payload.get("frames")
+                if raw_frames is None:
+                    frames = self._coordinator._intake.generate_synthetic_coil_frames(
+                        num_coils=int(payload.get("coils", 5)),
+                        zones_per_coil=int(payload.get("zones", 6)),
+                        frames_per_zone=int(payload.get("frames_per_zone", 4)),
+                        include_anomalies=True,
+                        base_ts_ms=1_700_000_100_000,
+                    )
+                    watermark_ms = max(f.ts_ms for f in frames) + 100
+                else:
+                    if not isinstance(raw_frames, list):
+                        raise IntakeValidationError("frames must be a JSON array")
+                    frames = [CoilGaugeFrame.from_dict(item) for item in raw_frames]
+                    if "watermark_ms" not in payload:
+                        raise IntakeValidationError("watermark_ms is required when frames are supplied")
+                    watermark_ms = int(payload["watermark_ms"])
+                result = self._coordinator.run_shadow_trial(
+                    candidate,
+                    frames,
+                    watermark_ms,
+                    micro_batch_size=int(payload.get("micro_batch_size", 8)),
+                )
+                return (HTTPStatus.OK, result)
+
+            if upper_method == "POST" and path in (
+                "/api/v1/galvanizing/switch/adjudicate",
+                "/api/v1/galvanizing/adjudicate",
+                "/api/v1/galvanizing/verdict",
+            ):
+                payload = self._parse_json_body(body_bytes)
+                config = _config_from_payload(payload)
+                candidate = None
+                if any(key in payload for key in ("version", "policy_name", "target_gsm")):
+                    active = self._coordinator.store.get_active_policy()
+                    candidate = _candidate_policy_from_payload(payload, active)
+                result = self._coordinator.adjudicate_grade_switch(config=config, candidate_policy=candidate)
+                return (HTTPStatus.OK, result)
+
+            if upper_method == "POST" and path in (
+                "/api/v1/galvanizing/switch/acceptance",
+                "/api/v1/galvanizing/acceptance",
+                "/api/v1/galvanizing/switch/replay",
+            ):
+                report = self._coordinator.run_switch_acceptance()
+                return (HTTPStatus.OK if report.passed else HTTPStatus.UNPROCESSABLE_ENTITY, report.to_dict())
 
             return (
                 HTTPStatus.NOT_FOUND,
